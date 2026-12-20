@@ -9,6 +9,7 @@ the configured language priority, preferring text over image (PGS/VOBSUB).
 import json
 import logging
 import os
+import stat
 import subprocess
 import time
 
@@ -165,6 +166,8 @@ def check_complete(path):
     Raises VideoNotReady while it is still being copied, and VideoIncomplete when it
     is cut short and hasn't been written to for hours. Reads a few kB only."""
     st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        return  # a folder, or a pipe that would block on open
     actual = st.st_size
     idle = time.time() - st.st_mtime
     if idle < -3600:

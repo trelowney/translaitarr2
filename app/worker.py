@@ -127,8 +127,9 @@ def _video_ready(job_id, path, name, cfg):
         db.set_status(job_id, "error", error=str(e))
         notify.send(cfg, "failed", "Translation failed", f"{name}: {e}", file=path)
         return False
-    except OSError:
-        pass  # missing or unreadable: the job itself reports that
+    except Exception as e:  # noqa: BLE001 - this check must never stop the queue
+        # Missing, unreadable or nonsense path: let the job run into it and report it.
+        log.debug("Job %s: could not check %s: %s", job_id, path, e)
     if job_id in _waiting:
         _waiting.discard(job_id)
         log.info("Job %s: the video is complete now", job_id)
