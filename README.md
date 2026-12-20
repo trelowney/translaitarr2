@@ -66,6 +66,8 @@ translAItarr2 handles those cases:
   automatically on a release upgrade, or manually per-title. An optional
   [import webhook](#import-webhook-optional) lets Sonarr/Radarr hand over new files the moment
   they're imported.
+- **Waits for the whole file** — a video that Sonarr/Radarr is still copying into the library
+  stays in the queue until all of it is there, so you never get subtitles that stop halfway.
 - **Media server refresh** — tells **Jellyfin, Emby or Plex** to re-read just that title after a
   subtitle is written or removed, so it shows up in seconds instead of after the next library scan.
 - **Notifications** — like Sonarr/Radarr's Connect: **Pushover, Discord, Telegram, ntfy, Gotify,
@@ -397,6 +399,12 @@ subtitle, or a sidecar `.srt`. Otherwise it selects the best available source
 subtitle (by your priority order), extracting or OCR-ing it if needed, and queues a
 translation. A re-translation is triggered automatically when a video file is
 replaced by a newer (upgraded) release.
+
+Before a job starts, the size written in the video's own header (MKV, WebM, MP4, MOV) is
+compared with what is on disk. If part of the file is still missing, the job shows
+**waiting** in the Queue and looks again every minute while other jobs carry on. Other
+formats wait until nothing has written to the file for a minute. A video that is cut short and
+hasn't changed for 6 hours fails with **video is incomplete**; press Retry once it's fixed.
 
 If that upgraded release **already includes your target language** (as audio or an
 embedded subtitle), there's nothing to re-translate — and the `.srt` translAItarr2

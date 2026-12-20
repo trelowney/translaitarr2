@@ -1589,7 +1589,8 @@ def translate_file(file_path, cfg, force=False, usage=None, fails=None):
     """Translate one video file's best source subtitle to the target language.
 
     Returns (outcome, model_calls). outcome is 'translated' or 'skipped:<reason>'.
-    Raises RuntimeError on unrecoverable problems (no source, extraction failure).
+    Raises RuntimeError on unrecoverable problems (no source, extraction failure) and
+    media.VideoNotReady if the video was written to while its subtitles were being read.
     """
     usage = usage if usage is not None else {}
     fails = fails if fails is not None else {}
@@ -1620,6 +1621,8 @@ def translate_file(file_path, cfg, force=False, usage=None, fails=None):
              "external sidecar" if src_kind == "sidecar" else f"stream {stream_idx}",
              src_lang, src_lang_code, where)
 
+    before = media.file_state(file_path) if src_kind != "sidecar" else None
+
     out_srt = Path(file_path).with_suffix("")  # strip extension
     out_srt = out_srt.parent / f"{Path(file_path).stem}.{target_code}.srt"
 
@@ -1632,6 +1635,8 @@ def translate_file(file_path, cfg, force=False, usage=None, fails=None):
             ocr_pgs_to_srt(file_path, stream_idx, src_lang_code, raw_srt, tmp)
         else:
             extract_subtitle(file_path, stream_idx, raw_srt)
+        if before and media.file_state(file_path) != before:
+            raise media.VideoNotReady("video changed while its subtitles were being read")
         strip_stray_indices(raw_srt)
 
         sdh = cfg.get("sdh", {})

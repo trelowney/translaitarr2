@@ -6,6 +6,7 @@ threads never share one (sqlite connections are not thread-safe).
 """
 import logging
 import sqlite3
+import time
 from datetime import datetime, timedelta
 
 import config as cfgmod
@@ -67,6 +68,7 @@ def init_db():
                 "ALTER TABLE jobs ADD COLUMN provider TEXT DEFAULT ''",
                 "ALTER TABLE jobs ADD COLUMN verify_note TEXT",
                 "ALTER TABLE jobs ADD COLUMN log TEXT",
+                "ALTER TABLE jobs ADD COLUMN wait_until REAL DEFAULT 0",
                 "ALTER TABLE model_daily_calls ADD COLUMN fails INTEGER DEFAULT 0"):
         try:
             conn.execute(ddl)
@@ -126,7 +128,8 @@ def prune_jobs(keep=20):
 def get_next_pending():
     conn = get_db()
     row = conn.execute(
-        "SELECT id, file_path, title, force, action, provider FROM jobs WHERE status='pending' ORDER BY id LIMIT 1"
+        "SELECT id, file_path, title, force, action, provider FROM jobs "
+        "WHERE status='pending' AND COALESCE(wait_until, 0) <= ? ORDER BY id LIMIT 1", (time.time(),)
     ).fetchone()
     conn.close()
     return (row["id"], row["file_path"], row["title"], bool(row["force"]), row["action"],
@@ -136,12 +139,24 @@ def get_next_pending():
 def set_status(job_id, status, result=None, error=None, verify_note=None):
     conn = get_db()
     if status == "processing":
-        conn.execute("UPDATE jobs SET status=?, started_at=datetime('now') WHERE id=?", (status, job_id))
+        conn.execute("UPDATE jobs SET status=?, started_at=datetime('now'), result=NULL WHERE id=?", (status, job_id))
     else:
         conn.execute(
             "UPDATE jobs SET status=?, finished_at=datetime('now'), result=?, error=?, verify_note=? WHERE id=?",
             (status, result, error, verify_note, job_id),
         )
+    conn.commit()
+    conn.close()
+
+
+def defer(job_id, seconds, note):
+    """Put a job back in the queue, not to be picked up for `seconds`. Other jobs run
+    meanwhile; `note` is shown in the Queue."""
+    conn = get_db()
+    conn.execute(
+        "UPDATE jobs SET status='pending', started_at=NULL, finished_at=NULL, result=?, wait_until=? WHERE id=?",
+        (note, time.time() + seconds, job_id),
+    )
     conn.commit()
     conn.close()
 
@@ -194,7 +209,7 @@ def has_errored_job(path):
 def retry(job_id):
     conn = get_db()
     conn.execute(
-        "UPDATE jobs SET status='pending', error=NULL, started_at=NULL, finished_at=NULL WHERE id=?",
+        "UPDATE jobs SET status='pending', error=NULL, started_at=NULL, finished_at=NULL, wait_until=0 WHERE id=?",
         (job_id,),
     )
     conn.commit()

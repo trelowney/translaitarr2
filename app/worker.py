@@ -21,6 +21,8 @@ log = logging.getLogger("translaitarr2")
 
 _started = False
 
+COPY_RECHECK = 60  # s before looking again at a video that is still being copied
+
 
 class _JobLogCapture(logging.Handler):
     """Collects log lines emitted while a single job runs, so the Queue can show a
@@ -100,6 +102,39 @@ def start():
     log.info("Worker + automation threads started")
 
 
+_waiting = set()  # jobs already logged as waiting, so a long copy doesn't fill the log
+
+
+def _wait_for_video(job_id, name, reason):
+    db.defer(job_id, COPY_RECHECK, f"waiting: {reason}")
+    if job_id not in _waiting:
+        log.info("Job %s: %s — %s, trying again every minute", job_id, name, reason)
+    _waiting.add(job_id)
+
+
+def _video_ready(job_id, path, name, cfg):
+    """False if the job can't start because its video isn't completely on disk: the job
+    is then put back to wait, or failed when the file is simply cut short."""
+    try:
+        if not media.uses_sidecar_source(path, cfg):
+            media.check_complete(path)
+    except media.VideoNotReady as e:
+        _wait_for_video(job_id, name, e)
+        return False
+    except media.VideoIncomplete as e:
+        _waiting.discard(job_id)
+        log.error("Job %s FAILED: %s", job_id, e)
+        db.set_status(job_id, "error", error=str(e))
+        notify.send(cfg, "failed", "Translation failed", f"{name}: {e}", file=path)
+        return False
+    except OSError:
+        pass  # missing or unreadable: the job itself reports that
+    if job_id in _waiting:
+        _waiting.discard(job_id)
+        log.info("Job %s: the video is complete now", job_id)
+    return True
+
+
 def _loop():
     while True:
         job = db.get_next_pending()
@@ -130,6 +165,9 @@ def _loop():
             continue
 
         name = title or os.path.basename(path)
+        if not _video_ready(job_id, path, name, cfg):
+            continue
+
         _job_log.start()
         _active_job["id"] = job_id
         log.info("Job %s: starting [%s] — %s", job_id, action, title or path)
@@ -171,6 +209,8 @@ def _loop():
                     db.set_status(job_id, "done", result=outcome)
                     log.info("Job %s: %s", job_id, outcome)
             scanner.invalidate(path)
+        except media.VideoNotReady as e:
+            _wait_for_video(job_id, name, e)
         except translator.AllModelsExhaustedError as e:
             log.warning("Job %s: %s — requeuing, sleeping until reset", job_id, e)
             db.set_status(job_id, "pending")

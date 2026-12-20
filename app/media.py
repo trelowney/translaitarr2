@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 
 log = logging.getLogger("translaitarr2")
 
@@ -65,6 +66,133 @@ def ffprobe_streams(path):
     except (subprocess.SubprocessError, ValueError, OSError) as e:
         log.warning("ffprobe failed for %s: %s", path, e)
         return []
+
+
+# ── Is the video completely there? ────────────────────────────────────────────
+# Sonarr/Radarr copy a big release into the library for minutes, and the file is
+# visible under its final name the whole time. Its header already states the full
+# duration and ffmpeg reads the part that exists without an error, so translating
+# at that moment silently gives subtitles that stop halfway.
+
+COPY_QUIET = 60             # s without a write before a file of unknown size counts as done
+COPY_GIVE_UP = 6 * 3600     # s without a write before a short file counts as broken
+_MAX_BOXES = 4096
+
+
+class VideoNotReady(Exception):
+    """The video is still being written; try again later."""
+
+
+class VideoIncomplete(RuntimeError):
+    """The video is cut short and nothing is writing to it any more."""
+
+
+def _ebml_int(buf, pos, keep_marker):
+    """Read one EBML variable-length integer. Returns (value, length)."""
+    first = buf[pos]
+    length = 9 - first.bit_length()
+    if length > 8 or pos + length > len(buf):
+        raise ValueError("bad EBML integer")
+    value = first if keep_marker else first & ((1 << (8 - length)) - 1)
+    for b in buf[pos + 1:pos + length]:
+        value = (value << 8) | b
+    return value, length
+
+
+def _mkv_size(f):
+    """Size a Matroska/WebM file says it has, or None if it doesn't say."""
+    f.seek(0)
+    buf, pos = f.read(65536), 0
+    try:
+        while True:
+            elem, n = _ebml_int(buf, pos, True)
+            size, m = _ebml_int(buf, pos + n, False)
+            if elem == 0x18538067:  # Segment
+                return None if size == (1 << (7 * m)) - 1 else pos + n + m + size
+            pos += n + m + size
+    except (IndexError, ValueError):
+        return None
+
+
+def _mp4_size(f, actual):
+    """Size an MP4/MOV file needs for all its top-level boxes, or None if it can't be told."""
+    pos, seen = 0, set()
+    for _ in range(_MAX_BOXES):
+        f.seek(pos)
+        head = f.read(16)
+        if len(head) < 8:
+            break
+        size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+        if not all(32 <= c < 127 for c in kind):
+            break  # padding after the last box
+        if size == 1 and len(head) == 16:
+            size = int.from_bytes(head[8:16], "big")
+        if size < 8:
+            return None  # 0 = "runs to the end of the file"
+        seen.add(kind)
+        pos += size
+        if pos > actual:
+            return pos
+    else:
+        return None
+    # Ends cleanly between two boxes, but the index or the data is still to come.
+    return actual if {b"moov", b"mdat"} <= seen else actual + 1
+
+
+def _expected_size(f, actual):
+    f.seek(0)
+    head = f.read(8)
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return _mkv_size(f)
+    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"skip"):
+        return _mp4_size(f, actual)
+    return None
+
+
+def _human(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+
+
+def file_state(path):
+    """(size, mtime): changes whenever something writes to or replaces the file."""
+    st = os.stat(path)
+    return st.st_size, st.st_mtime_ns
+
+
+def check_complete(path):
+    """Return quietly when the whole video is on disk.
+
+    Raises VideoNotReady while it is still being copied, and VideoIncomplete when it
+    is cut short and hasn't been written to for hours. Reads a few kB only."""
+    st = os.stat(path)
+    actual = st.st_size
+    idle = time.time() - st.st_mtime
+    if idle < -3600:
+        idle = COPY_GIVE_UP  # date far in the future: it says nothing about activity
+    with open(path, "rb") as f:
+        expected = _expected_size(f, actual)
+        f.seek(max(0, actual - 4096))
+        # Some copy tools reserve the full size first and fill it in afterwards.
+        hollow = not any(f.read(4096))
+
+    if expected is not None and actual < expected:
+        have = f"{_human(actual)} of {_human(expected)}" if expected > actual + 1 else _human(actual)
+        if idle < COPY_GIVE_UP:
+            raise VideoNotReady(f"video is still being copied ({have})")
+        if actual < expected * 0.99:
+            raise VideoIncomplete(f"video is incomplete ({have})")
+        log.warning("%s is slightly cut short (%s), using it as it is", os.path.basename(path), have)
+    elif hollow and idle < COPY_GIVE_UP:
+        raise VideoNotReady("video is still being copied (its end is empty so far)")
+    elif expected is None and idle < COPY_QUIET:
+        raise VideoNotReady("making sure the video is fully copied (it was written to a moment ago)")
+
+
+def uses_sidecar_source(path, cfg):
+    """True when the translation is made from an external .srt, not from the video."""
+    return (cfg["translation"].get("source_preference", "video") == "sidecar"
+            and find_source_sidecar(path, cfg["languages"]["source_priority"],
+                                    cfg["languages"]["target"]["code"]) is not None)
 
 
 def _lang(stream):
